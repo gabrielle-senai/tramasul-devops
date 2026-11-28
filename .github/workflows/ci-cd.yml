@@ -1,0 +1,100 @@
+name: CI/CD - TramaSul One-Page
+
+# Quando o pipeline roda
+on:
+  push:
+    branches: [ main ]      # a cada alteração enviada para o main
+  workflow_dispatch:        # botão "Run workflow" para rodar manualmente
+
+jobs:
+
+  # ============================================================
+  # 1) CI - Integração Contínua
+  # ============================================================
+  ci:
+    name: CI - Validação, build e teste
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o código do repositório
+        uses: actions/checkout@v4
+
+      - name: Verificar estrutura do projeto
+        run: |
+          test -f app/index.html && echo "OK: app/index.html encontrado"
+          test -f Dockerfile     && echo "OK: Dockerfile encontrado"
+          grep -q "INSTANCE_LABEL" app/index.html && echo "OK: rótulo da instância presente"
+
+      - name: Build da imagem Docker (usa o Dockerfile)
+        run: docker build -t tramasul-onepage:${{ github.sha }} .
+
+      - name: Testar o container
+        run: |
+          docker run -d --name teste -p 8080:80 tramasul-onepage:${{ github.sha }}
+          sleep 5
+          curl -fsS http://localhost:8080/ | grep -q "TramaSul"
+          echo "OK: página respondendo dentro do container"
+
+      - name: Remover container de teste
+        if: always()
+        run: docker rm -f teste || true
+
+  # ============================================================
+  # 2) CD - Implantação Contínua na EC2
+  # ============================================================
+  cd:
+    name: CD - Deploy na EC2
+    needs: ci                 # só roda se o CI passar
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy via SSH na instância EC2
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+            echo ">> Atualizando código"
+            if [ ! -d ~/tramasul-devops ]; then
+              git clone https://github.com/${{ github.repository }}.git ~/tramasul-devops
+            fi
+            cd ~/tramasul-devops
+            git fetch origin main
+            git reset --hard origin/main
+
+            echo ">> Build da imagem com o Dockerfile"
+            sudo docker build -t tramasul-onepage:${{ github.sha }} -t tramasul-onepage:latest .
+
+            echo ">> Substituindo o container"
+            sudo docker rm -f tramasul || true
+            sudo docker run -d --name tramasul -p 80:80 --restart unless-stopped tramasul-onepage:latest
+
+            echo ">> Limpando imagens antigas"
+            sudo docker image prune -f
+
+            sleep 5
+            curl -fsS http://localhost/ | grep -q "TramaSul"
+            sudo docker ps --filter name=tramasul
+            echo ">> Deploy concluído (commit ${{ github.sha }})"
+
+  # ============================================================
+  # 3) Verificação pós-deploy (monitoramento)
+  # ============================================================
+  verificacao:
+    name: Verificação - Página no ar
+    needs: cd
+    runs-on: ubuntu-latest
+    steps:
+      - name: Testar a página pelo IP público
+        run: |
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
+            http://${{ secrets.EC2_HOST }}/ | grep -q "TramaSul"
+          echo "OK: página publicada e acessível"
+
+      - name: Resumo da execução
+        run: |
+          echo "## ✅ Deploy da TramaSul concluído" >> $GITHUB_STEP_SUMMARY
+          echo "- Commit: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Autor: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Imagem: \`tramasul-onepage:${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Status: página acessível pelo IP público da EC2" >> $GITHUB_STEP_SUMMARY
