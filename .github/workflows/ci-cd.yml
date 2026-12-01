@@ -1,18 +1,20 @@
 name: CI/CD - TramaSul One-Page
 
-# Quando o pipeline roda
 on:
   push:
-    branches: [ main ]      # a cada alteração enviada para o main
-  workflow_dispatch:        # botão "Run workflow" para rodar manualmente
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/tramasul-onepage
 
 jobs:
 
   # ============================================================
-  # 1) CI - Integração Contínua
+  # 1) CI - valida, constrói, testa e publica no Docker Hub
   # ============================================================
   ci:
-    name: CI - Validação, build e teste
+    name: CI - Build, teste e push no Docker Hub
     runs-on: ubuntu-latest
     steps:
       - name: Baixar o código do repositório
@@ -25,11 +27,11 @@ jobs:
           grep -q "INSTANCE_LABEL" app/index.html && echo "OK: rótulo da instância presente"
 
       - name: Build da imagem Docker (usa o Dockerfile)
-        run: docker build -t tramasul-onepage:${{ github.sha }} .
+        run: docker build -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
 
       - name: Testar o container
         run: |
-          docker run -d --name teste -p 8080:80 tramasul-onepage:${{ github.sha }}
+          docker run -d --name teste -p 8080:80 $IMAGE:${{ github.sha }}
           sleep 5
           curl -fsS http://localhost:8080/ | grep -q "TramaSul"
           echo "OK: página respondendo dentro do container"
@@ -38,47 +40,60 @@ jobs:
         if: always()
         run: docker rm -f teste || true
 
+      - name: Login no Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publicar a imagem no Docker Hub
+        run: |
+          docker push $IMAGE:${{ github.sha }}
+          docker push $IMAGE:latest
+
   # ============================================================
-  # 2) CD - Implantação Contínua na EC2
+  # 2) CD - a EC2 baixa a imagem do Docker Hub e troca o container
   # ============================================================
   cd:
     name: CD - Deploy na EC2
-    needs: ci                 # só roda se o CI passar
+    needs: ci
     runs-on: ubuntu-latest
     steps:
       - name: Deploy via SSH na instância EC2
         uses: appleboy/ssh-action@v1
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          TAG: ${{ github.sha }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
+          envs: DH_USER,DH_TOKEN,TAG
           script: |
             set -e
-            echo ">> Atualizando código"
-            if [ ! -d ~/tramasul-devops ]; then
-              git clone https://github.com/${{ github.repository }}.git ~/tramasul-devops
-            fi
-            cd ~/tramasul-devops
-            git fetch origin main
-            git reset --hard origin/main
+            IMAGE="$DH_USER/tramasul-onepage"
 
-            echo ">> Build da imagem com o Dockerfile"
-            sudo docker build -t tramasul-onepage:${{ github.sha }} -t tramasul-onepage:latest .
+            echo ">> Login no Docker Hub"
+            echo "$DH_TOKEN" | sudo docker login -u "$DH_USER" --password-stdin
+
+            echo ">> Baixando a imagem $TAG do Docker Hub"
+            sudo docker pull "$IMAGE:$TAG"
 
             echo ">> Substituindo o container"
             sudo docker rm -f tramasul || true
-            sudo docker run -d --name tramasul -p 80:80 --restart unless-stopped tramasul-onepage:latest
+            sudo docker run -d --name tramasul -p 80:80 --restart unless-stopped "$IMAGE:$TAG"
 
-            echo ">> Limpando imagens antigas"
-            sudo docker image prune -f
+            sudo docker logout
+            sudo docker image prune -af
 
             sleep 5
             curl -fsS http://localhost/ | grep -q "TramaSul"
             sudo docker ps --filter name=tramasul
-            echo ">> Deploy concluído (commit ${{ github.sha }})"
+            echo ">> Deploy concluído (imagem $TAG)"
 
   # ============================================================
-  # 3) Verificação pós-deploy (monitoramento)
+  # 3) Verificação pós-deploy
   # ============================================================
   verificacao:
     name: Verificação - Página no ar
@@ -96,5 +111,5 @@ jobs:
           echo "## ✅ Deploy da TramaSul concluído" >> $GITHUB_STEP_SUMMARY
           echo "- Commit: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- Autor: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
-          echo "- Imagem: \`tramasul-onepage:${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Imagem publicada no Docker Hub: \`tramasul-onepage:${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- Status: página acessível pelo IP público da EC2" >> $GITHUB_STEP_SUMMARY
